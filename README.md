@@ -5,11 +5,23 @@ Close-range (≤10 m) drone detection for precision aiming, targeting an
 and outputs angular/positional data to a downstream kinetic aiming subsystem.
 Latency budget end-to-end ~50–100 ms.
 
-**Status: Proof of Concept, host side complete.** The detector is a bitstream on
-a ZCU102, the PYNQ driver exists, the numeric path from PyTorch to the built
-graph is verified end to end, and the board's Linux image is built. The board
-itself has not arrived, so exactly one junction is untested: real hardware
-against the simulation.
+**Status: Proof of concept verified on ZCU102.** The accelerator matched
+simulation bit for bit over 60 validation frames. The live camera pipeline ran
+on the board with images of drones presented to the camera. Field accuracy
+remains unmeasured pending footage of real drones through the intended lens.
+
+## Measured performance
+
+| ZCU102 benchmark, September 28, 2026 | Latency | Throughput |
+|---|---|---|
+| Live camera pipeline, 600 frames | **35.8 ms** median, 38.3 ms at the 95th percentile | **113 frames per second** |
+| Accelerator alone | **22.6 ms** per frame | **168 frames per second** at steady state |
+
+Live latency runs from the camera driver's timestamp to the tracker output, so
+it excludes exposure and any sensor readout before the timestamp. A separate
+70,000-frame bench run recorded a maximum of **46.8 ms** over that same interval.
+
+## Project status
 
 ```
 yolov8n-P3 (float, ReLU6)  →  Brevitas QAT (W4A4)  →  QONNX  →  FINN  →  bitstream  →  PYNQ
@@ -21,14 +33,14 @@ yolov8n-P3 (float, ReLU6)  →  Brevitas QAT (W4A4)  →  QONNX  →  FINN  → 
 | 0 | Scaffolding | done |
 | 1 | Dataset acquisition + merge | done — 36,903 images |
 | 2 | Augmentation (close-range framing) | done, in-loop via hyp |
-| 3 | Float training — gate mAP50 > 0.85 | done — **0.988** close, **0.993** mid |
+| 3 | Float training — gate mAP50 > 0.85 | done — **0.9855** close, **0.9893** mid |
 | 4 | Brevitas QAT | done — W8A8 free, W4A4 costs ~1 pt |
 | 5 | QONNX export | done, both gates pass |
-| 5b–5c | FINN build → bitstream | done — 30.0% LUT, 75.8% BRAM, timing closed |
+| 5b–5c | FINN build → bitstream | done — original build and September rebuild verified |
 | 7 | Retarget to drones (yolov8n-P3) | done |
 | 8 | Board bring-up, host side | done — driver, verification, Linux image |
-| 9 | **Board bring-up, hardware** | **blocked: board not here** |
-| 10 | Tracking + aim output (§11) | code exists, **never run on real data** |
+| 9 | Board bring-up, hardware | done — on-board comparison passed |
+| 10 | Tracking + aim output (§11) | bench-tested on the board; field validation pending |
 
 The network that ships is **yolov8n-P3 ReLU6 at W4A4, 192×320**. The project
 started on YOLOv5n and that line was removed once it stopped being used; the
@@ -40,11 +52,11 @@ is in git.
 | | |
 |---|---|
 | **this file** | how to reproduce, step by step |
-| [.claude/docs/build_notes.md](.claude/docs/build_notes.md) | **why** each step is the way it is — every measurement, every trap. ~1,600 lines, organised as findings, not instructions. Read the relevant § before changing anything in `qat/`, `export/` or a FINN build. |
+| [.claude/docs/build_notes.md](.claude/docs/build_notes.md) | measurements and findings from training, build, and on-board verification |
+| [.claude/docs/issues.md](.claude/docs/issues.md) | validation gaps and open issues |
 | [CLAUDE.md](CLAUDE.md) | current status, locked decisions, open questions |
 | [deploy/README.md](deploy/README.md) | what goes on the card, and what each file is |
 | [deploy/petalinux/README.md](deploy/petalinux/README.md) | the board's Linux image, in detail |
-| [TODO.md](TODO.md) | the original sketch of the tracking flow, now written up as §11 |
 
 ---
 
@@ -250,6 +262,12 @@ the false-alarm cell.
 Per-regime mAP, mean IoU of matched true positives, **mean centre error** in
 pixels and as a fraction of image diagonal, and false positives per regime.
 `empty` has no ground truth and is scored as a background false-alarm rate.
+
+The `val_empty` subset includes hard negatives such as birds and aircraft.
+Some receive confidence scores in the same range as mid-regime drone
+detections. One airliner clip accounts for more than half of the manually
+reviewed false alarms, so the measured rates describe this validation set.
+See [build notes §13](.claude/docs/build_notes.md#13-false-alarms-birds-and-planes-are-drones-to-the-network--2026-09-26).
 
 ```bash
 uv run yolo detect val model=runs/train/v8n_p3_relu62/weights/best.pt \
@@ -477,7 +495,9 @@ built, and three settings are load-bearing: `MACHINE_NAME=zcu102-rev1.0`, the
 
 ## 9. First run on hardware
 
-Not done — the board has not arrived.
+The on-board comparison passed on September 23, 2026, and passed again with
+the rebuilt bitstream on September 28. All 3,744,000 output values across 60
+frames matched the simulation. See [build notes §11](.claude/docs/build_notes.md#11-board-bring-up-petalinux-for-zcu102--2026-08-19).
 
 | | |
 |---|---|
@@ -531,9 +551,6 @@ is built on the host with `ext_modules` empty. `ipython` must be named
 explicitly: it is an undeclared dependency of `pynqmetadata`, and `import pynq`
 dies without it. Reasoning and the rebuild recipe are in build_notes §11.10.
 
-What remains genuinely unknown is one line: whether `Device.devices` is
-non-empty on the real board.
-
 ---
 
 ## 10. Run a model on a webcam stream
@@ -556,9 +573,7 @@ uv run yolo predict \
 
 ### Caveat: this is a demo harness
 
-`predict` is per-frame and stateless — NMS, annotate, display. It answers *"does
-the model see the drone through my camera"*, and nothing more. Everything that
-turns detections into an aim command is specified in §11 and **not implemented**.
+`predict` is a stateless demo that annotates and displays detections per frame.
 
 ---
 
@@ -567,14 +582,9 @@ turns detections into an aim command is specified in §11 and **not implemented*
 [deploy/track.py](deploy/track.py) — `AimTracker`, one instance per camera,
 `update()` once per frame.
 
-**What is and is not done.** The algorithm is written and exercised on synthetic
-tracks: it converges on a crossing target, holds state through a detection
-dropout, rejects a teleporting outlier and re-seeds after `MISS_S`, holds the
-centring flag inside the hysteresis band and drops it on a slow drift past
-`D_high`. It has **never seen a real detection**, never run on the board, and
-**every threshold in it is a guess** — no footage exists through the real lens
-yet, and the centring gate depends on the aiming subsystem's tolerance, which is
-not specified. Treat the numbers as placeholders.
+The tracker was exercised on synthetic tracks and on the ZCU102 using a live
+camera pointed at drone images. Its thresholds remain placeholders pending
+field validation with footage of real drones through the intended lens.
 
 It consumes the **pre-NMS** boxes — `deploy/postprocess.decode()` output, before
 `nms()` — and emits two things for the aiming subsystem: the centre offset, and a
